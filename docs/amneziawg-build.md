@@ -6,14 +6,15 @@ them.
 
 | | |
 |---|---|
-| Repository | `amneziawg_release_repo`; set it to `anthonys-automations/amnesiawg` |
+| Repository | `amneziawg_release_repo`; set it to `anthonys-automations/amneziawg` |
 | Release tag | `amneziawg_version`, e.g. `v3.1.20261116` |
+| Checksums | `amneziawg_checksums`, the sha256 of each archive from the release's `SHA256SUMS` |
 | Assets | `amneziawg-linux-amd64.tar.gz`, `amneziawg-linux-arm64.tar.gz`, `SHA256SUMS` |
 | Archive contents | `amneziawg-go`, `awg`, `awg-quick` at the top level, statically linked |
 
 The role fetches
 `https://github.com/<repo>/releases/download/<tag>/amneziawg-linux-<arch>.tar.gz`,
-checks it against `SHA256SUMS` from the same release, unpacks it to
+checks it against the sha256 pinned in `amneziawg_checksums`, unpacks it to
 `/opt/amneziawg/<tag>/` and symlinks `amneziawg-go` and `awg` into
 `/usr/local/bin`. `awg-quick` is shipped for the image and for manual use;
 the role runs tunnels through its own `amneziawg@.service` instead.
@@ -114,7 +115,8 @@ GitHub Actions in that case.
    daily `release.yml` run publishes it. To release sooner, run
    `release.yml` by hand. To upgrade by hand, update the `*_VERSION` and
    `*_COMMIT` pair in the Dockerfile and merge to `main`.
-2. Set `amneziawg_version` to the new tag (role default in
+2. Set `amneziawg_version` to the new tag and `amneziawg_checksums` to the
+   values in that release's `SHA256SUMS` (role defaults in
    `roles/amneziawg/defaults/main.yml`, or per environment in `group_vars`).
 3. Run the vrouter playbooks one at a time: each restarts that vrouter's
    tunnel on the new binary and BGP fails over to the other one meanwhile.

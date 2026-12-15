@@ -1,10 +1,10 @@
-# amnesiawg
+# amneziawg
 
 Builds and publishes [AmneziaWG](https://amnezia.org) for Linux amd64 and arm64:
 
 - **Release binaries**: statically linked `amneziawg-go`, `awg` and `awg-quick`
   as `amneziawg-linux-<arch>.tar.gz` plus `SHA256SUMS` on the
-  [releases page](https://github.com/anthonys-automations/amnesiawg/releases).
+  [releases page](https://github.com/anthonys-automations/amneziawg/releases).
   They run on any distribution (Debian, Ubuntu, Alpine, ...).
 - **Container image**: [`anthonysautomations/amneziawg:<tag>`](https://hub.docker.com/r/anthonysautomations/amneziawg) (and
   `latest`), Alpine with the same binaries, `bash`, `iproute2` and `iptables`.
