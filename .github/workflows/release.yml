@@ -1,0 +1,220 @@
+# Builds and publishes a release: the static binaries as GitHub release assets
+# (what the Ansible amneziawg role downloads) and the runtime image on Docker
+# Hub (DOCKERHUB_REPOSITORY below), using the DOCKERHUB_USERNAME and
+# DOCKERHUB_TOKEN repository secrets.
+#
+# Releases are named after the amneziawg-go version they build; a rebuild of
+# the same version gets a -N suffix (scripts/release-tag.sh). A run releases
+# only when the Dockerfile changed since the last release of that version, so
+# the triggers below can fire freely:
+#   - a push to main that touches the Dockerfile,
+#   - a daily run, because Renovate merges with GITHUB_TOKEN and those pushes
+#     never start a workflow,
+#   - a manual run; `force` rebuilds an unchanged Dockerfile, e.g. to pick up
+#     Alpine package fixes in the image.
+#
+# Order matters: both architectures must build and pass their tests before
+# anything is tagged, and the GitHub release (which creates the git tag that
+# Ansible pins) comes last, after the image it advertises exists. A failure at
+# any point leaves no tag, so a rerun allocates the same version again.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [Dockerfile]
+  schedule:
+    # Daily, after the Renovate runs (03:00 UTC Tue/Fri) have merged.
+    - cron: '30 4 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild and release even if the Dockerfile is unchanged since the last release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# Two runs must never allocate the same tag or interleave their tag pushes.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # The publish guard fails closed if the build matrix drifts from this.
+  EXPECTED_PLATFORMS: linux/amd64,linux/arm64
+  # Must match build.yml. Never put it in a step or job output: the namespace
+  # equals the DOCKERHUB_USERNAME secret, and Actions drops any output whose
+  # value contains a secret.
+  DOCKERHUB_REPOSITORY: anthonysautomations/amneziawg
+
+jobs:
+  prepare:
+    # Only main is released; a dispatch from another branch does nothing.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          # History and tags, to compare with the last release.
+          fetch-depth: 0
+
+      - name: Allocate release tag
+        id: tag
+        env:
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086 # FORCE is empty or a single flag
+          tag=$(bash scripts/release-tag.sh ${FORCE})
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          if [[ -n "${tag}" ]]; then
+            echo "Releasing ${tag}" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Nothing to release: the last release already contains this Dockerfile." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.tag != ''
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.prepare.outputs.tag }}
+      publish: true
+    secrets: inherit
+
+  publish:
+    # No `if: always()` - this dependency is the gate. If any architecture
+    # failed, was cancelled, or never got a runner, nothing is tagged.
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download release archives
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Download image digests
+        uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Checksum release archives
+        run: |
+          set -euo pipefail
+          cd dist
+          for platform in ${EXPECTED_PLATFORMS//,/ }; do
+            test -s "amneziawg-linux-${platform#linux/}.tar.gz"
+          done
+          sha256sum amneziawg-linux-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Verify and tag the image
+        id: image
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          image="${DOCKERHUB_REPOSITORY}"
+
+          expected_count=$(awk -F, '{ print NF }' <<< "${EXPECTED_PLATFORMS}")
+          digest_count=$(find /tmp/digests -type f | wc -l)
+          if [[ "${digest_count}" -ne "${expected_count}" ]]; then
+            echo "error: expected ${expected_count} architecture digests, found ${digest_count}" >&2
+            exit 1
+          fi
+
+          # The artifact file names are the bare digests pushed by the build jobs.
+          refs=()
+          for digest_file in /tmp/digests/*; do
+            refs+=("${image}@sha256:$(basename "${digest_file}")")
+          done
+
+          create_args=(
+            --annotation "index:org.opencontainers.image.title=amneziawg"
+            --annotation "index:org.opencontainers.image.version=${TAG}"
+            --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}"
+            --annotation "index:org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          )
+
+          docker buildx imagetools create --dry-run \
+            "${create_args[@]}" "${refs[@]}" > /tmp/release-manifest.json
+          covered_platforms=$(jq -r '[.manifests[] | select(.platform != null and .platform.os != "unknown")
+                     | .platform.os + "/" + .platform.architecture]
+                     | unique | join(",")' /tmp/release-manifest.json)
+          expected_platforms=$(tr ',' '\n' <<< "${EXPECTED_PLATFORMS}" | sort | paste -sd, -)
+          if [[ "${covered_platforms}" != "${expected_platforms}" ]]; then
+            echo "error: candidate manifest covers [${covered_platforms}], expected [${expected_platforms}]" >&2
+            exit 1
+          fi
+
+          docker buildx imagetools create --tag "${image}:${TAG}" --tag "${image}:latest" \
+            "${create_args[@]}" "${refs[@]}"
+          digest=$(docker buildx imagetools inspect --format '{{ json .Manifest }}' "${image}:${TAG}" | jq -r .digest)
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "published: ${image}:${TAG} (${digest}) covers ${covered_platforms}"
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          arg() { sed -n "s/^ARG $1=//p" Dockerfile; }
+          from() { awk -v stage="$1" '$1 == "FROM" && $NF == stage { for (i = 2; i <= NF; i++) if ($i !~ /^--/) { print $i; exit } }' Dockerfile; }
+          go_image=$(from go-build)
+          notes=$(cat <<EOF
+          | Component | Version | Commit |
+          |---|---|---|
+          | [amneziawg-go](https://github.com/amnezia-vpn/amneziawg-go) | \`$(arg AWG_GO_VERSION)\` | \`$(arg AWG_GO_COMMIT)\` |
+          | [amneziawg-tools](https://github.com/amnezia-vpn/amneziawg-tools) | \`$(arg AWG_TOOLS_VERSION)\` | \`$(arg AWG_TOOLS_COMMIT)\` |
+
+          Built with \`${go_image%@*}\`. The archives hold statically linked \`amneziawg-go\`, \`awg\` and \`awg-quick\` and run on any Linux distribution.
+
+          Image: [\`${DOCKERHUB_REPOSITORY}:${TAG}@${DIGEST}\`](https://hub.docker.com/r/${DOCKERHUB_REPOSITORY}/tags?name=${TAG})
+          EOF
+          )
+          gh release create "${TAG}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "${TAG}" \
+            --notes "${notes}"
+
+      - name: Add release summary
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          {
+            echo "## Release ${TAG}"
+            echo "- **Release:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+            echo "- **Image:** [${DOCKERHUB_REPOSITORY}:${TAG}](https://hub.docker.com/r/${DOCKERHUB_REPOSITORY}/tags?name=${TAG}) (\`${DIGEST}\`)"
+            echo "- **Platforms:** ${EXPECTED_PLATFORMS}"
+            echo "- **Commit:** ${GITHUB_SHA}"
+          } >> "$GITHUB_STEP_SUMMARY"

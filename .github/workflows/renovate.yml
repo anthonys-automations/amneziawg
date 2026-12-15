@@ -1,0 +1,204 @@
+# Standalone (self-hosted) Renovate run. Keeps the pinned base images (golang,
+# alpine, the Dockerfile syntax) and the upstream amneziawg-go and
+# amneziawg-tools tags up to date. This workflow's cron is the single source of
+# truth for run timing (renovate.json has no `schedule`); renovate.json holds
+# the update and automerge policy.
+#
+# The loop: Renovate opens one grouped PR, this workflow dispatches
+# validate.yml on it, the next run merges it once green, and release.yml's
+# daily run publishes the merged Dockerfile.
+name: Renovate
+
+on:
+  workflow_dispatch:
+    inputs:
+      logLevel:
+        description: 'Renovate log level'
+        required: false
+        default: 'info'
+        type: choice
+        options:
+          - info
+          - debug
+
+  schedule:
+    # Tuesday and Friday at 03:00 UTC, before release.yml's daily 04:30 run.
+    - cron: '0 3 * * 2,5'
+
+# Renovate pushes branches and opens PRs with the built-in GITHUB_TOKEN, so the
+# job needs write scopes. `issues: write` is for the dependency dashboard issue;
+# `actions: write` lets this job dispatch validate.yml on the bot's branches,
+# and checks/statuses read is how Renovate sees the resulting branch status.
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+  checks: read
+  statuses: read
+
+concurrency:
+  group: renovate
+  cancel-in-progress: false
+
+env:
+  # Shared by the config validator, the custom manager test and the Renovate
+  # run so all use the same release. Pinned independently of the action's
+  # default renovate-version, so moving it is a deliberate Renovate upgrade.
+  RENOVATE_IMAGE_TAG: '43'
+  # Written inside the container; /tmp is bind-mounted by the action, so the
+  # verification step below can read it back on the runner.
+  RENOVATE_LOG_FILE: /tmp/renovate-log.ndjson
+
+jobs:
+  renovate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      # A run with an invalid renovate.json still exits 0 from the action, so
+      # it would silently do nothing. Validate first so bad config fails here.
+      - name: Validate Renovate configuration
+        run: |
+          docker run --rm \
+            --volume "${{ github.workspace }}:/usr/src/app" \
+            "ghcr.io/renovatebot/renovate:${RENOVATE_IMAGE_TAG}" \
+            renovate-config-validator --strict
+
+      - name: Test upstream source pin updates
+        run: |
+          docker run --rm \
+            --volume "${{ github.workspace }}:/workspace:ro" \
+            --entrypoint /usr/local/renovate/node \
+            "ghcr.io/renovatebot/renovate:${RENOVATE_IMAGE_TAG}" \
+            /workspace/scripts/test-renovate.mjs
+
+      - name: Run Renovate
+        uses: renovatebot/github-action@v46.2.0
+        env:
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          RENOVATE_PLATFORM: github
+          RENOVATE_PLATFORM_AUTOMERGE: 'false'
+          RENOVATE_ONBOARDING: 'false'
+          RENOVATE_REQUIRE_CONFIG: 'required'
+          LOG_LEVEL: ${{ inputs.logLevel || 'info' }}
+          LOG_FILE: ${{ env.RENOVATE_LOG_FILE }}
+          LOG_FILE_LEVEL: info
+          # Authenticating the *platform* does not authenticate the github.com
+          # *datasource*: without this every github-tags lookup is skipped as
+          # `github-token-required`, which silently covers both upstream
+          # amneziawg pins and every action pin.
+          GITHUB_COM_TOKEN: ${{ github.token }}
+        with:
+          renovate-version: ${{ env.RENOVATE_IMAGE_TAG }}
+          # The action's default allow-list plus LOG_FILE*, which has to be
+          # added explicitly or no log file is produced to inspect.
+          env-regex: '^(?:RENOVATE_\w+|LOG_LEVEL|LOG_FILE|LOG_FILE_LEVEL|GITHUB_COM_TOKEN|NODE_OPTIONS|NO_COLOR|(?:HTTPS?|NO)_PROXY|(?:https?|no)_proxy)$'
+          # The built-in GITHUB_TOKEN, not a PAT. Consequences: its pushes never
+          # start a workflow run (hence the explicit dispatch below and
+          # release.yml's daily schedule), it cannot write under
+          # .github/workflows (Actions bumps go to the dependency dashboard),
+          # and it cannot read Dependabot alerts (disabled in renovate.json).
+          token: ${{ github.token }}
+
+      # Renovate exits 0 even when the repository run ends in an error state
+      # (config validation, auth failures, ...). Inspect the structured log.
+      - name: Verify Renovate run
+        run: |
+          set -euo pipefail
+
+          if [[ ! -s "${RENOVATE_LOG_FILE}" ]]; then
+            echo "::error::Renovate produced no log file at ${RENOVATE_LOG_FILE}; cannot confirm it ran."
+            exit 1
+          fi
+
+          # bunyan levels: 50 = error, 60 = fatal.
+          errors=$(jq -s '[.[] | select(.level >= 50)] | length' "${RENOVATE_LOG_FILE}")
+          if [[ "${errors}" -gt 0 ]]; then
+            echo "::error::Renovate logged ${errors} error(s):"
+            jq -rs '.[] | select(.level >= 50) | "  \(.msg)"' "${RENOVATE_LOG_FILE}"
+            exit 1
+          fi
+
+          result=$(jq -rs 'last(.[] | select(.msg == "Repository finished") | .result) // "missing"' "${RENOVATE_LOG_FILE}")
+          echo "Repository result: ${result}"
+          if [[ "${result}" != "done" ]]; then
+            echo "::error::Renovate finished with result '${result}' instead of 'done'."
+            exit 1
+          fi
+
+      # Nothing the bot pushes starts a workflow run, so a renovate/* branch
+      # carries no status and automerge would wait forever. An explicitly
+      # dispatched workflow_dispatch run *is* allowed: its checks land on the
+      # branch head and the next Renovate run merges the PR once they are green.
+      - name: Dispatch validation on Renovate branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          branches=$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/heads/renovate/" \
+            --jq '.[].ref | sub("^refs/heads/"; "")')
+
+          if [[ -z "${branches}" ]]; then
+            echo "No renovate/* branches to validate."
+            exit 0
+          fi
+
+          while read -r branch; do
+            [[ -n "${branch}" ]] || continue
+            sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${branch}" --jq '.sha')
+
+            # Only a branch head that has no validation yet needs a dispatch.
+            existing=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${sha}/check-runs" \
+              --jq '[.check_runs[] | select(.name | startswith("validate"))] | length')
+            if [[ "${existing}" -gt 0 ]]; then
+              echo "${branch}@${sha:0:7}: already validated (${existing} check run(s))"
+              continue
+            fi
+
+            if gh workflow run validate.yml --ref "${branch}"; then
+              echo "${branch}@${sha:0:7}: validation dispatched"
+            else
+              echo "::warning::Could not dispatch validate.yml on ${branch}; it will be retried on the next run."
+            fi
+          done <<< "${branches}"
+
+      - name: Add run summary
+        if: always()
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+
+          {
+            echo "## Renovate Summary"
+            echo "- **Repository:** ${GITHUB_REPOSITORY}"
+            echo "- **Trigger:** ${GITHUB_EVENT_NAME}"
+            echo "- **Result:** ${JOB_STATUS}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Link every PR this run touched, so an unattended (and possibly
+          # auto-merged) dependency change can be audited from the run.
+          if [[ -s "${RENOVATE_LOG_FILE}" ]]; then
+            prs=$(jq -rs --arg base "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/pull" '
+              [ .[] | select(.pr != null) | {pr: .pr, title: (.prTitle // ""), msg: .msg} ]
+              | group_by(.pr)
+              | map("- [#\(.[0].pr)](\($base)/\(.[0].pr)) \(.[0].title) — \([.[].msg] | unique | join(", "))")
+              | .[]' "${RENOVATE_LOG_FILE}")
+          else
+            prs=""
+          fi
+
+          if [[ -n "${prs}" ]]; then
+            {
+              echo
+              echo "### Pull requests"
+              echo "${prs}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- **Pull requests:** none created or updated" >> "$GITHUB_STEP_SUMMARY"
+          fi

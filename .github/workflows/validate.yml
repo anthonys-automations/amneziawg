@@ -1,0 +1,32 @@
+# Build and test without publishing, for pull requests and Renovate branches.
+#
+# The Renovate bot authenticates with GITHUB_TOKEN, whose pushes and pull
+# requests never start a workflow run, so a `renovate/*` branch would carry no
+# status and automerge would wait forever. renovate.yml dispatches this
+# workflow on those branches instead (an API-triggered `workflow_dispatch`
+# does run); its checks land on the branch head and Renovate merges once they
+# are green. Renovate finds them by the `validate` prefix of the check names.
+name: Validate
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Shellcheck
+        run: shellcheck scripts/*.sh
+      - name: Test release tag allocation
+        run: bash scripts/test-release-tag.sh
+
+  validate:
+    uses: ./.github/workflows/build.yml
+    with:
+      version: validate-${{ github.sha }}
+      publish: false

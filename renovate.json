@@ -1,0 +1,53 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard"
+  ],
+  "description": "Config for the standalone Renovate run in .github/workflows/renovate.yml. Run timing is owned solely by that workflow's cron, so there is no 'schedule' here and an on-demand workflow_dispatch run is never blocked. Renovate merges its own PRs ('platformAutomerge' off: GitHub's auto-merge queue needs branch protection with required checks) once .github/workflows/validate.yml, which the Renovate workflow dispatches on each renovate/* branch, is green; .github/workflows/release.yml then publishes the merged Dockerfile on its next daily run. 'prHourlyLimit' is off because its default counts PRs already closed in the same hour and then silently skips creating the PR. Note: 'comment' is not a Renovate option and fails config validation, so annotations live in 'description' fields.",
+  "timezone": "Etc/UTC",
+  "automerge": true,
+  "automergeType": "pr",
+  "platformAutomerge": false,
+  "prCreation": "immediate",
+  "prHourlyLimit": 0,
+  "rebaseWhen": "behind-base-branch",
+  "separateMajorMinor": false,
+  "labels": [
+    "dependencies"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The Dockerfile builds amneziawg-go and amneziawg-tools from upstream git tags. Each *_VERSION tag ARG is followed by the commit it must resolve to, so Renovate moves both together (the github-tags digest is the tag's peeled commit) and the build refuses a tag that was re-pointed. Every upstream tag is a candidate: upstream ships no binaries, so a tag is the release.",
+      "managerFilePatterns": [
+        "/^Dockerfile$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+ARG \\w+_VERSION=(?<currentValue>\\S+)\\s+ARG \\w+_COMMIT=(?<currentDigest>[a-f0-9]{40})"
+      ]
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Everything actionable lands in one branch/PR, so a run produces a single validate.yml dispatch, a single merge and a single release, rather than one release per dependency (an amneziawg-go bump and a tools bump in separate merges would otherwise publish both v<go> and v<go>-2). github-actions stays out of the group because GITHUB_TOKEN cannot push under .github/workflows, and a grouped branch containing such a change would fail for every other update in it too.",
+      "matchManagers": [
+        "dockerfile",
+        "custom.regex"
+      ],
+      "groupName": "all dependencies"
+    },
+    {
+      "description": "GitHub Actions updates are listed on the dependency dashboard instead of raising branches: GITHUB_TOKEN has no 'workflow' scope, so pushing a change under .github/workflows is rejected and the run would fail on every attempt. Tick an item on the dashboard only if you intend to apply that bump by hand.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "automerge": false,
+      "dependencyDashboardApproval": true
+    }
+  ],
+  "vulnerabilityAlerts": {
+    "description": "Disabled because the run authenticates with the built-in GITHUB_TOKEN, which cannot read Dependabot alerts, so leaving it on only logs 'Cannot access vulnerability alerts' on every run. Dependabot alerts would not cover the pinned base images or upstream git tags anyway.",
+    "enabled": false
+  }
+}
