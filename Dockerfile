@@ -4,14 +4,14 @@
 # commit it points at (*_COMMIT); the build refuses a tag that resolves to
 # another commit. AWG_GO_VERSION also names the release (see release.yml).
 # renovate: datasource=github-tags depName=amnezia-vpn/amneziawg-go
-ARG AWG_GO_VERSION=v3.1.20261116
-ARG AWG_GO_COMMIT=08fe3d33bbb116be09a6183d02609311b8b0c9e8
+ARG AWG_GO_VERSION=v3.1.20261221
+ARG AWG_GO_COMMIT=1015ffbe5c7c17b1911521bdd9c8f63b8bfc5c11
 # renovate: datasource=github-tags depName=amnezia-vpn/amneziawg-tools
 ARG AWG_TOOLS_VERSION=v3.1.20260812
 ARG AWG_TOOLS_COMMIT=ee0f0a9aa34ff0a0da4b3433b9512781cfe02843
 
 # amneziawg-go: pure Go, cross-compiled on the build host, fully static.
-FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS go-build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS go-build
 ARG AWG_GO_VERSION AWG_GO_COMMIT TARGETOS TARGETARCH
 ENV CGO_ENABLED=0 \
     GOTOOLCHAIN=local \
@@ -37,7 +37,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
        go build -trimpath -ldflags '-s -w' -o /out/amneziawg-go .
 
 # awg / awg-quick: C, linked statically against musl so it runs on any distro.
-FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS tools-build
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS tools-build
 ARG AWG_TOOLS_VERSION AWG_TOOLS_COMMIT
 RUN apk add --no-cache git build-base linux-headers
 RUN <<'EOF'
@@ -57,7 +57,7 @@ RUN make -C /src/src LDFLAGS=-static \
 
 # Runs for every target platform, natively in CI, so nothing is released whose
 # binaries are dynamically linked, mis-stamped or fail to start.
-FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS verify
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS verify
 ARG AWG_GO_VERSION
 RUN apk add --no-cache bash binutils
 COPY --from=go-build /out/amneziawg-go /out/
@@ -81,7 +81,7 @@ FROM scratch AS artifacts
 COPY --from=verify /out/ /
 
 # Runtime image
-FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk add --no-cache bash iproute2 iptables
 COPY --from=artifacts / /usr/bin/
 CMD ["amneziawg-go", "--version"]
